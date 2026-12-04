@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         改 贴吧页面精简
 // @namespace    https://coding.net/u/BackRunner/p/GreaseMonkey-JS/git
-// @version      2.9.2
+// @version      2.9.3
 // @description  【可能是你遇到的最好用的贴吧精简脚本】，去除各种广告及扰眼模块，全面支持各种贴吧页面，免登录看帖，【倒序看帖】；本地修改版：新版（SPA）页面免登录看回复、去广告，移除已失效的旧版专属功能；桌面与 iPad/Safari 通用（document-start + 触摸自适应面板）
 // @match      *://tieba.baidu.com/*
 // @match      *://dq.tieba.com/*
@@ -9,7 +9,9 @@
 // @match      *://jump.bdimg.com/*
 // @exclude      *://tieba.baidu.com/f/fdir*
 // @run-at       document-start
-// @require      https://cdn.staticfile.net/jquery/3.4.1/jquery.min.js
+// 故意不使用 @require：油猴类管理器会在执行脚本前先下载 require 的资源，
+// 移动端网络慢时会把注入整体拖后几秒，直接导致免登录补丁错过登录态请求。
+// jQuery 改由脚本自己异步加载（见 ensureJQuery），只影响设置面板。
 // @license      MIT
 // @grant        unsafeWindow
 // @grant        GM_setValue
@@ -1107,8 +1109,8 @@
                     attempts = parseInt(sessionStorage.getItem('tbjj_late_count') || '0', 10) || 0;
                     lastTime = parseInt(sessionStorage.getItem('tbjj_late_time') || '0', 10) || 0;
                 } catch(e){}
-                //最多自动重试 2 次，且两次之间至少隔 60 秒，避免死循环
-                if (attempts < 2 && (Date.now() - lastTime) > 60000){
+                //最多自动重试 1 次，且与上次间隔 60 秒以上，避免死循环
+                if (attempts < 1 && (Date.now() - lastTime) > 60000){
                     try{
                         sessionStorage.setItem('tbjj_late_count', String(attempts + 1));
                         sessionStorage.setItem('tbjj_late_time', String(Date.now()));
@@ -1144,6 +1146,15 @@
             box.id = 'tbjjDiagText';
             box.setAttribute('style','display:none;position:fixed !important;left:8px !important;bottom:140px !important;max-width:82vw !important;padding:8px 10px !important;border-radius:8px !important;background:rgba(0,0,0,.85) !important;color:#fff !important;font-size:12px !important;line-height:1.6 !important;z-index:2147483002 !important;word-break:break-all !important;');
             box.textContent = text;
+            var reload = document.createElement('div');
+            reload.setAttribute('style','margin-top:6px !important;color:#8cf !important;text-decoration:underline !important;cursor:pointer !important;');
+            reload.textContent = '点我重新加载（脚本修复）';
+            reload.addEventListener('click', function(){
+                try{
+                    location.reload();
+                } catch(e){}
+            });
+            box.appendChild(reload);
             dot.addEventListener('click', function(){
                 box.style.display = (box.style.display === 'block') ? 'none' : 'block';
             });
