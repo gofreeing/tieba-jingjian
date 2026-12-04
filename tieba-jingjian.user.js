@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         改 贴吧页面精简
 // @namespace    https://coding.net/u/BackRunner/p/GreaseMonkey-JS/git
-// @version      2.9.1
+// @version      2.9.2
 // @description  【可能是你遇到的最好用的贴吧精简脚本】，去除各种广告及扰眼模块，全面支持各种贴吧页面，免登录看帖，【倒序看帖】；本地修改版：新版（SPA）页面免登录看回复、去广告，移除已失效的旧版专属功能；桌面与 iPad/Safari 通用（document-start + 触摸自适应面板）
 // @match      *://tieba.baidu.com/*
 // @match      *://dq.tieba.com/*
@@ -270,6 +270,11 @@
                 noLogin();
             }
         }
+        //自检：判断钩子有没有赶上登录态请求，必要时自动刷新一次
+        console.warn('贴吧页面精简: 自检已排队');
+        setTimeout(function(){
+            selfCheck();
+        }, 2500);
     });
     //第二阶段：依赖 jQuery 的界面部分
     waitForBody(function(){
@@ -933,6 +938,8 @@
                 return;
             }
             win.__tbNoLoginHooked__ = true;
+            win.__tbNoLoginHits__ = 0;
+            win.__tbNoLoginPath__ = 'xhr';
             var O = win.Object || Object;
             var J = win.JSON || JSON;
             var SYNC_URL = '/c/s/pc/sync';
@@ -940,6 +947,29 @@
             if (!proto){
                 return;
             }
+            //顺带把 fetch 也兜一下（个别版本会走 fetch 拉配置）
+            try{
+                if (win.fetch){
+                    var nativeFetch = win.fetch;
+                    win.fetch = function(input){
+                        var url = (typeof input === 'string') ? input : ((input && input.url) || '');
+                        var p = nativeFetch.apply(this, arguments);
+                        if (String(url).indexOf(SYNC_URL) === -1){
+                            return p;
+                        }
+                        return p.then(function(res){
+                            return res.text().then(function(body){
+                                win.__tbNoLoginHits__ = (win.__tbNoLoginHits__ || 0) + 1;
+                                try{
+                                    return new win.Response(rewrite(body), { status: res.status, headers: res.headers });
+                                } catch(e){
+                                    return new Response(rewrite(body), { status: res.status });
+                                }
+                            });
+                        });
+                    };
+                }
+            } catch(e){}
             var nativeOpen = proto.open;
             var textDesc = O.getOwnPropertyDescriptor(proto, 'responseText');
             var respDesc = O.getOwnPropertyDescriptor(proto, 'response');
@@ -996,11 +1026,129 @@
             proto.open = function(method, url){
                 try{
                     this.__tbNoLogin__ = String(url || '').indexOf(SYNC_URL) !== -1;
+                    if (this.__tbNoLogin__){
+                        win.__tbNoLoginHits__ = (win.__tbNoLoginHits__ || 0) + 1;
+                    }
                     this.__tbNoLoginText__ = undefined;
                     this.__tbNoLoginJson__ = undefined;
                 } catch(e){}
                 return nativeOpen.apply(this, arguments);
             };
+        } catch(e){}
+    }
+
+    //无侵入读取页面上下文的状态（注入一个同步执行的内联脚本，把结果写进属性再读回来）
+    //这样在拿不到 unsafeWindow 的环境里也能判断钩子到底装没装、拦没拦到
+    function probePage(){
+        var result = { hook: false, hits: 0, login: '?', mask: false, maskHidden: false };
+        try{
+            var mask = document.querySelector('.login-guard-mask');
+            result.mask = !!mask;
+            if (mask){
+                try{
+                    result.maskHidden = getComputedStyle(mask).display === 'none';
+                } catch(e){}
+            }
+            var root = document.documentElement || document.body;
+            if (!root){
+                return result;
+            }
+            var probe = document.createElement('div');
+            probe.id = 'tbjjProbe';
+            probe.setAttribute('style','display:none !important');
+            root.appendChild(probe);
+            var script = document.createElement('script');
+            script.textContent = '(function(){var d=document.getElementById("tbjjProbe");if(!d){return;}' +
+                'try{d.setAttribute("data-hook", String(!!window.__tbNoLoginHooked__));' +
+                'd.setAttribute("data-hits", String(window.__tbNoLoginHits__||0));' +
+                'var u={};try{u=JSON.parse(localStorage.getItem("tiabaPcLocalStorage")||"{}");}catch(e){}' +
+                'd.setAttribute("data-login", String(u&&u.user?u.user.is_login:"?"));' +
+                '}catch(e){}})();';
+            root.appendChild(script);
+            script.parentNode.removeChild(script);
+            result.hook = probe.getAttribute('data-hook') === 'true';
+            result.hits = parseInt(probe.getAttribute('data-hits') || '0', 10) || 0;
+            var login = probe.getAttribute('data-login');
+            result.login = (login === null || login === 'undefined') ? '?' : login;
+            probe.parentNode.removeChild(probe);
+        } catch(e){}
+        return result;
+    }
+    //自检：确认免登录补丁真的赶上了，要是没赶上就自动刷新一次（每 60 秒最多一次，避免死循环）
+    function selfCheck(){
+        try{
+            console.warn('贴吧页面精简: 开始自检');
+            if (!isNewTieba()){
+                return;
+            }
+            var info = probePage();
+            var version = '?';
+            try{
+                version = GM_info.script.version;
+            } catch(e){}
+            var summary = '精简 v' + version +
+                ' | 钩子:' + (info.hook ? '已装' : '未装') +
+                ' | 命中:' + info.hits +
+                ' | is_login:' + info.login +
+                ' | 遮罩:' + (info.mask ? (info.maskHidden ? '已隐藏' : '存在') : '无');
+            console.warn('贴吧页面精简: 自检 ' + summary);
+            if (info.hits > 0){
+                try{
+                    sessionStorage.removeItem('tbjj_late_count');
+                    sessionStorage.removeItem('tbjj_late_time');
+                } catch(e){}
+                return;
+            }
+            //命中了 0 次 → 钩子没赶上登录态请求（或根本没装上），遮罩还在就刷新重来
+            if (info.mask){
+                var attempts = 0;
+                var lastTime = 0;
+                try{
+                    attempts = parseInt(sessionStorage.getItem('tbjj_late_count') || '0', 10) || 0;
+                    lastTime = parseInt(sessionStorage.getItem('tbjj_late_time') || '0', 10) || 0;
+                } catch(e){}
+                //最多自动重试 2 次，且两次之间至少隔 60 秒，避免死循环
+                if (attempts < 2 && (Date.now() - lastTime) > 60000){
+                    try{
+                        sessionStorage.setItem('tbjj_late_count', String(attempts + 1));
+                        sessionStorage.setItem('tbjj_late_time', String(Date.now()));
+                    } catch(e){}
+                    console.warn('贴吧页面精简: 免登录补丁没赶上，自动刷新重试（第 ' + (attempts + 1) + ' 次）');
+                    location.reload();
+                    return;
+                }
+                console.warn('贴吧页面精简: 免登录补丁持续未生效，已停止自动刷新');
+            }
+            //实在不行时，在页面左下角显示一个可点开的小红点，方便反馈
+            showDiagBadge(summary + ' | ' + navigator.userAgent.slice(0, 60));
+        } catch(e){}
+    }
+    function showDiagBadge(text){
+        try{
+            var dot = document.getElementById('tbjjDiagDot');
+            if (dot){
+                var box = document.getElementById('tbjjDiagText');
+                if (box){
+                    box.textContent = text;
+                }
+                return;
+            }
+            if (!document.body){
+                return;
+            }
+            dot = document.createElement('div');
+            dot.id = 'tbjjDiagDot';
+            dot.textContent = '!';
+            dot.setAttribute('style','position:fixed !important;left:8px !important;bottom:110px !important;width:22px !important;height:22px !important;line-height:22px !important;text-align:center !important;border-radius:50% !important;background:#ff6b35 !important;color:#fff !important;font-size:14px !important;font-weight:bold !important;z-index:2147483002 !important;');
+            var box = document.createElement('div');
+            box.id = 'tbjjDiagText';
+            box.setAttribute('style','display:none;position:fixed !important;left:8px !important;bottom:140px !important;max-width:82vw !important;padding:8px 10px !important;border-radius:8px !important;background:rgba(0,0,0,.85) !important;color:#fff !important;font-size:12px !important;line-height:1.6 !important;z-index:2147483002 !important;word-break:break-all !important;');
+            box.textContent = text;
+            dot.addEventListener('click', function(){
+                box.style.display = (box.style.display === 'block') ? 'none' : 'block';
+            });
+            document.body.appendChild(dot);
+            document.body.appendChild(box);
         } catch(e){}
     }
 
