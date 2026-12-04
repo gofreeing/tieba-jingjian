@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         改 贴吧页面精简
 // @namespace    https://coding.net/u/BackRunner/p/GreaseMonkey-JS/git
-// @version      2.9.0
+// @version      2.9.1
 // @description  【可能是你遇到的最好用的贴吧精简脚本】，去除各种广告及扰眼模块，全面支持各种贴吧页面，免登录看帖，【倒序看帖】；本地修改版：新版（SPA）页面免登录看回复、去广告，移除已失效的旧版专属功能；桌面与 iPad/Safari 通用（document-start + 触摸自适应面板）
 // @match      *://tieba.baidu.com/*
 // @match      *://dq.tieba.com/*
@@ -36,6 +36,13 @@
 // 如果您觉得本脚本好用可以赞助我一点零花
 // donate@backrunner.top (支付宝)
 // === 更新日志 ===
+// 2026.12.04 - 2.9.1
+// 修复移动端（iPad/Safari）需要反复刷新才生效的问题：
+// 1. 免登录钩子与 CSS 不再等待 jQuery，页面 body 一到就装（此前要等 @require 或多个 CDN 兜底完成，经常错过登录态请求）
+// 2. jQuery 三个 CDN 改为并行竞速，4 秒超时直接放行，核心功能不受影响
+// 3. 新增 unsafeWindow 直改 XHR 原型的挂载路径，内联脚本被站点 CSP 拦截时也能生效
+// 4. 遮罩兜底：即使钩子装晚了，也用 CSS 隐藏「登录后查看全部评论内容」，内容照常可读可加载
+// 5. GM 存储读写加兜底，扩展不提供 GM_getValue 时退回 localStorage，不再整脚本报错
 // 2026.12.01 - 2.9.0（合并版）
 // 桌面版与 iPad/Safari 版合并为单一脚本：统一 document-start + 等待 body、jQuery 多源兜底、
 // unsafeWindow 缺失兜底、面板按触摸/鼠标自动切换交互方式
@@ -93,6 +100,49 @@
     //=====================
     var startTime = new Date().getTime();
     var finishTime = -1;
+    //先抓住 GM 存储函数（部分扩展只提供 GM.getValue 这类异步接口，或完全不给）
+    var __gmGet = (typeof GM_getValue === 'function') ? GM_getValue : null;
+    var __gmSet = (typeof GM_setValue === 'function') ? GM_setValue : null;
+    var __gmDel = (typeof GM_deleteValue === 'function') ? GM_deleteValue : null;
+    //存储读写：GM 存储不可用时退回 localStorage，避免整个脚本因为读设置失败而挂掉
+    function storeGet(name, defaultValue){
+        if (__gmGet){
+            try{
+                var value = __gmGet(name, defaultValue);
+                if (value !== undefined){
+                    return value;
+                }
+            } catch(e){}
+        }
+        try{
+            var raw = window.localStorage.getItem('tbjj_' + name);
+            if (raw !== null){
+                return JSON.parse(raw);
+            }
+        } catch(e){}
+        return defaultValue;
+    }
+    function storeSet(name, value){
+        if (__gmSet){
+            try{
+                __gmSet(name, value);
+                return;
+            } catch(e){}
+        }
+        try{
+            window.localStorage.setItem('tbjj_' + name, JSON.stringify(value));
+        } catch(e){}
+    }
+    function storeDel(name){
+        if (__gmDel){
+            try{
+                __gmDel(name);
+            } catch(e){}
+        }
+        try{
+            window.localStorage.removeItem('tbjj_' + name);
+        } catch(e){}
+    }
     //是否为新版（SPA 前端）页面
     //旧版页面是服务端渲染，一定会带 PageData；新版是纯前端应用，没有这个对象
     function isNewTieba(){
@@ -143,7 +193,8 @@
             run();
         });
     }
-    //确保 jQuery 可用（@require 在某些扩展里可能加载失败，这里做一次兜底）
+    //确保 jQuery 可用
+    //多个 CDN 并行竞速（串行等待最坏要等十几次超时），谁先到用谁；超时后直接放弃，不影响核心功能
     function ensureJQuery(callback){
         if (typeof jQuery !== 'undefined'){
             callback();
@@ -154,59 +205,78 @@
             'https://cdn.jsdelivr.net/npm/jquery@3.4.1/dist/jquery.min.js',
             'https://lib.baomitu.com/jquery/3.4.1/jquery.min.js'
         ];
-        var i = 0;
-        var failed = false;
-        function next(){
-            if (typeof jQuery !== 'undefined'){
-                callback();
+        var finished = false;
+        function finish(reason){
+            if (finished){
                 return;
             }
-            if (i >= urls.length){
-                if (!failed){
-                    failed = true;
-                    console.error('贴吧页面精简: jQuery 加载失败，部分功能将不可用');
-                    callback();
-                }
-                return;
+            finished = true;
+            if (typeof jQuery === 'undefined'){
+                console.warn('贴吧页面精简: jQuery 未能加载（' + reason + '）');
             }
-            var s = document.createElement('script');
-            s.src = urls[i++];
-            s.onload = function(){
-                if (typeof jQuery !== 'undefined'){
-                    callback();
-                } else {
-                    next();
-                }
-            };
-            s.onerror = next;
-            (document.head || document.documentElement).appendChild(s);
+            callback();
         }
-        next();
+        var pending = urls.length;
+        for (var i = 0; i < urls.length; i++){
+            (function(url){
+                var s = document.createElement('script');
+                s.src = url;
+                s.onload = function(){
+                    if (typeof jQuery !== 'undefined'){
+                        finish('ok');
+                        return;
+                    }
+                    if (--pending <= 0){
+                        finish('all-failed');
+                    }
+                };
+                s.onerror = function(){
+                    if (--pending <= 0){
+                        finish('all-failed');
+                    }
+                };
+                (document.head || document.documentElement).appendChild(s);
+            })(urls[i]);
+        }
+        //兜底：4 秒还没好就先放行，核心功能不受影响
+        setTimeout(function(){
+            finish('timeout');
+        }, 4000);
     }
     //=========================
     //        主执行区
     //=========================
+    //第一阶段：核心功能，不依赖 jQuery
+    //jQuery 在移动端扩展里可能要等好几秒（@require 失败还要走多源兜底），
+    //如果等它到位再装免登录钩子，就会错过 /c/s/pc/sync 请求，只能刷新碰运气
+    waitForBody(function(){
+        //控制台信息
+        console.warn('贴吧页面精简: 初始化');
+        //初始化
+        initialize();
+        console.warn('贴吧页面精简: 启动');
+        //重定向
+        if (isRedirect){
+            redirect();
+        }
+        //css修改
+        appendCSS();
+        //免登录
+        if (noLoginProcess){
+            if (isNewTieba()){
+                //新版页面没有 PageData，改为改写接口返回的登录态
+                noLoginNew();
+            } else {
+                noLogin();
+            }
+        }
+    });
+    //第二阶段：依赖 jQuery 的界面部分
     waitForBody(function(){
     ensureJQuery(function(){
-    //控制台信息
-    console.warn('贴吧页面精简: 初始化');
-    //初始化
-    initialize();
-    console.warn('贴吧页面精简: 启动');
-    //重定向
-    if (isRedirect){
-        redirect();
-    }
-    //css修改
-    appendCSS();
-    //免登录
-    if (noLoginProcess){
-        if (isNewTieba()){
-            //新版页面没有 PageData，改为改写接口返回的登录态
-            noLoginNew();
-        } else {
-            noLogin();
-        }
+    if (typeof jQuery === 'undefined'){
+        console.warn('贴吧页面精简: jQuery 不可用，跳过界面相关功能（核心功能已生效）');
+        return;
     }
     if (postprocess){
         //惰性脚本执行
@@ -374,7 +444,7 @@
         isCtrlPanelOn = initialize_var("isCtrlPanelOn",true);
     }
     function initialize_var(name,defaultSet){
-        var obj = GM_getValue(name,defaultSet);
+        var obj = storeGet(name,defaultSet);
         if (obj === undefined){
             obj = defaultSet;
         }
@@ -606,6 +676,12 @@
             //信息流广告卡（帖子页 / 吧页列表通用），隐藏后虚拟列表项高度会塌陷为 0，不会留白
             cssText += '.pb-ad-wrapper,.feed-ad-container,.ad-content-wrapper,.ad-comment-content{display:none !important;}';
             cssText += '.virtual-list-item[data-key^="ad__"]{display:none !important;}';
+            //免登录开启时兜底隐藏「登录后查看全部评论内容」的遮罩
+            //遮罩是绝对定位的白色渐变层，隐藏它不影响布局；这样即使 XHR 钩子装晚了，内容也不会被挡住
+            if (noLoginProcess){
+                cssText += '.login-guard-mask{display:none !important;}';
+                cssText += '.pc-pb-comments-login-guard{overflow:visible !important;max-height:none !important;}';
+            }
         }
 
         //设置面板css
@@ -812,19 +888,36 @@
     //这里在页面上下文里改写该接口返回，让前端认为已登录，从而直接展示全部楼层与楼中楼。
     function noLoginNew(){
         try{
-            if (document.getElementById('tiebaNoLoginNew') !== null){
-                return;
+            //路径一：扩展提供了 unsafeWindow，直接从沙箱改页面上的 XHR 原型
+            //       不依赖内联脚本，站点 CSP 再严也拦不住
+            var pageWin = null;
+            try{
+                if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow !== window){
+                    pageWin = unsafeWindow;
+                }
+            } catch(e){
+                pageWin = null;
             }
-            var parent = document.head || document.body || document.documentElement;
-            if (!parent){
-                setTimeout(noLoginNew, 10);
-                return;
+            if (pageWin){
+                try{
+                    hookPageXHR(pageWin);
+                } catch(e){
+                    console.warn('贴吧页面精简: unsafeWindow 方式挂载失败，改用内联脚本');
+                }
             }
-            var script = document.createElement('script');
-            script.id = 'tiebaNoLoginNew';
-            script.textContent = '(' + newPageNoLoginHook.toString() + ')();';
-            parent.appendChild(script);
-            script.parentNode.removeChild(script);
+            //路径二：注入内联脚本，在页面上下文执行（unsafeWindow 不可用时使用）
+            if (document.getElementById('tiebaNoLoginNew') === null){
+                var parent = document.head || document.body || document.documentElement;
+                if (!parent){
+                    setTimeout(noLoginNew, 10);
+                    return;
+                }
+                var script = document.createElement('script');
+                script.id = 'tiebaNoLoginNew';
+                script.textContent = '(' + hookPageXHR.toString() + ')(window);';
+                parent.appendChild(script);
+                script.parentNode.removeChild(script);
+            }
             console.warn('贴吧页面精简: 新版免登录看帖已启用');
         } catch(e){
             console.error('贴吧页面精简: 新版免登录看帖加载错误');
@@ -832,21 +925,24 @@
         }
     }
 
-    //注入到页面上下文执行的钩子（不能引用外部变量）
-    function newPageNoLoginHook(){
+    //页面上下文钩子：把 /c/s/pc/sync 返回的 "is_login":0 改成 1
+    //既能被注入进页面执行，也能从沙箱直接传入 unsafeWindow 调用，所以不能引用任何外部变量
+    function hookPageXHR(win){
         try{
-            if (window.__tbNoLoginHooked__){
+            if (!win || win.__tbNoLoginHooked__){
                 return;
             }
-            window.__tbNoLoginHooked__ = true;
+            win.__tbNoLoginHooked__ = true;
+            var O = win.Object || Object;
+            var J = win.JSON || JSON;
             var SYNC_URL = '/c/s/pc/sync';
-            var proto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+            var proto = win.XMLHttpRequest && win.XMLHttpRequest.prototype;
             if (!proto){
                 return;
             }
             var nativeOpen = proto.open;
-            var textDesc = Object.getOwnPropertyDescriptor(proto, 'responseText');
-            var respDesc = Object.getOwnPropertyDescriptor(proto, 'response');
+            var textDesc = O.getOwnPropertyDescriptor(proto, 'responseText');
+            var respDesc = O.getOwnPropertyDescriptor(proto, 'response');
             function rewrite(text){
                 if (typeof text !== 'string' || text.indexOf('"is_login"') === -1){
                     return text;
@@ -854,7 +950,7 @@
                 return text.replace(/"is_login"\s*:\s*(?:0|"0")/g, '"is_login":1');
             }
             if (textDesc && textDesc.get){
-                Object.defineProperty(proto, 'responseText', {
+                O.defineProperty(proto, 'responseText', {
                     configurable: true,
                     get: function(){
                         var text = textDesc.get.call(this);
@@ -873,7 +969,7 @@
                 });
             }
             if (respDesc && respDesc.get){
-                Object.defineProperty(proto, 'response', {
+                O.defineProperty(proto, 'response', {
                     configurable: true,
                     get: function(){
                         if (!this.__tbNoLogin__){
@@ -886,7 +982,7 @@
                         if (type === 'json'){
                             if (this.__tbNoLoginJson__ === undefined){
                                 try{
-                                    this.__tbNoLoginJson__ = JSON.parse(this.responseText);
+                                    this.__tbNoLoginJson__ = J.parse(this.responseText);
                                 } catch(e){
                                     this.__tbNoLoginJson__ = respDesc.get.call(this);
                                 }
@@ -1185,22 +1281,22 @@
     }
     function btn_reset_click(){
         if (window.confirm('确认要重置设置？')){
-            GM_deleteValue("postprocess");
-            GM_deleteValue("isRedirect");
-            GM_deleteValue("sleepTime");
-            GM_deleteValue("delayScriptRunTimes");
-            GM_deleteValue("displayLive");
-            GM_deleteValue("displaySign");
-            GM_deleteValue("autoCloseGuide");
-            GM_deleteValue("sleepTimeWhenPageTurn");
-            GM_deleteValue("reverseSleepTime");
-            GM_deleteValue("homePageProcess");
-            GM_deleteValue("homeProcess");
-            GM_deleteValue("isHeadimg");
-            GM_deleteValue("groupPageProcess");
-            GM_deleteValue("noLoginProcess");
-            GM_deleteValue("reverse");
-            GM_deleteValue("checkrate");
+            storeDel("postprocess");
+            storeDel("isRedirect");
+            storeDel("sleepTime");
+            storeDel("delayScriptRunTimes");
+            storeDel("displayLive");
+            storeDel("displaySign");
+            storeDel("autoCloseGuide");
+            storeDel("sleepTimeWhenPageTurn");
+            storeDel("reverseSleepTime");
+            storeDel("homePageProcess");
+            storeDel("homeProcess");
+            storeDel("isHeadimg");
+            storeDel("groupPageProcess");
+            storeDel("noLoginProcess");
+            storeDel("reverse");
+            storeDel("checkrate");
             window.location.reload(true);
         }
     }
@@ -1242,21 +1338,21 @@
 
     //替换储存的设置
     function replaceStoredSettings(){
-        GM_setValue("postprocess",postprocess);
-        GM_setValue("isRedirect",isRedirect);
-        GM_setValue("sleepTime",sleepTime);
-        GM_setValue("delayScriptRunTimes",delayScriptRunTimes);
-        GM_setValue("displayLive",displayLive);
-        GM_setValue("displaySign",displaySign);
-        GM_setValue("autoCloseGuide",autoCloseGuide);
-        GM_setValue("sleepTimeWhenPageTurn",sleepTimeWhenPageTurn);
-        GM_setValue("reverseSleepTime",reverseSleepTime);
-        GM_setValue("homePageProcess",homePageProcess);
-        GM_setValue("homeProcess",homeProcess);
-        GM_setValue("isHeadimg",isHeadimg);
-        GM_setValue("noLoginProcess",noLoginProcess);
-        GM_setValue("reverse",reverse);
-        GM_setValue("checkrate",checkrate);
+        storeSet("postprocess",postprocess);
+        storeSet("isRedirect",isRedirect);
+        storeSet("sleepTime",sleepTime);
+        storeSet("delayScriptRunTimes",delayScriptRunTimes);
+        storeSet("displayLive",displayLive);
+        storeSet("displaySign",displaySign);
+        storeSet("autoCloseGuide",autoCloseGuide);
+        storeSet("sleepTimeWhenPageTurn",sleepTimeWhenPageTurn);
+        storeSet("reverseSleepTime",reverseSleepTime);
+        storeSet("homePageProcess",homePageProcess);
+        storeSet("homeProcess",homeProcess);
+        storeSet("isHeadimg",isHeadimg);
+        storeSet("noLoginProcess",noLoginProcess);
+        storeSet("reverse",reverse);
+        storeSet("checkrate",checkrate);
     }
     //头图禁用
     function disableForumCard(){
@@ -1321,8 +1417,8 @@
                 if (currentpage!=lastpage){
                     status = false;
                 }
-                GM_setValue('reverse_lastpage',currentpage);
-                GM_setValue('reverse_status',status);
+                storeSet('reverse_lastpage',currentpage);
+                storeSet('reverse_status',status);
                 if (status){
                     btn.innerHTML = '正序查看';
                 }else {
@@ -1345,7 +1441,7 @@
         if(status){
             console.log('click');
             //恢复正序
-            GM_setValue('reverse_status',false);
+            storeSet('reverse_status',false);
             var btns = document.getElementsByClassName('pb_list_pager')[0].children;
             if (btns.length === 0){
                 window.location.reload(true);
@@ -1359,7 +1455,7 @@
             }
         } else {
             //倒序
-            GM_setValue('reverse_status',true);
+            storeSet('reverse_status',true);
             btns = document.getElementsByClassName('pb_list_pager')[0].children;
             if (btns.length === 0){
                 window.location.reload(true);
