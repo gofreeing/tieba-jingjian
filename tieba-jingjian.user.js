@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         改 贴吧页面精简
 // @namespace    https://coding.net/u/BackRunner/p/GreaseMonkey-JS/git
-// @version      2.9.3
+// @version      2.9.4
 // @description  【可能是你遇到的最好用的贴吧精简脚本】，去除各种广告及扰眼模块，全面支持各种贴吧页面，免登录看帖，【倒序看帖】；本地修改版：新版（SPA）页面免登录看回复、去广告，移除已失效的旧版专属功能；桌面与 iPad/Safari 通用（document-start + 触摸自适应面板）
 // @match      *://tieba.baidu.com/*
 // @match      *://dq.tieba.com/*
@@ -9,6 +9,7 @@
 // @match      *://jump.bdimg.com/*
 // @exclude      *://tieba.baidu.com/f/fdir*
 // @run-at       document-start
+// @noframes
 // 故意不使用 @require：油猴类管理器会在执行脚本前先下载 require 的资源，
 // 移动端网络慢时会把注入整体拖后几秒，直接导致免登录补丁错过登录态请求。
 // jQuery 改由脚本自己异步加载（见 ensureJQuery），只影响设置面板。
@@ -272,11 +273,10 @@
                 noLogin();
             }
         }
-        //自检：判断钩子有没有赶上登录态请求，必要时自动刷新一次
-        console.warn('贴吧页面精简: 自检已排队');
+        //自检：判断钩子有没有赶上登录态请求（只提示，不做任何跳转/刷新）
         setTimeout(function(){
             selfCheck();
-        }, 2500);
+        }, 3000);
     });
     //第二阶段：依赖 jQuery 的界面部分
     waitForBody(function(){
@@ -1079,7 +1079,6 @@
     //自检：确认免登录补丁真的赶上了，要是没赶上就自动刷新一次（每 60 秒最多一次，避免死循环）
     function selfCheck(){
         try{
-            console.warn('贴吧页面精简: 开始自检');
             if (!isNewTieba()){
                 return;
             }
@@ -1095,34 +1094,13 @@
                 ' | 遮罩:' + (info.mask ? (info.maskHidden ? '已隐藏' : '存在') : '无');
             console.warn('贴吧页面精简: 自检 ' + summary);
             if (info.hits > 0){
-                try{
-                    sessionStorage.removeItem('tbjj_late_count');
-                    sessionStorage.removeItem('tbjj_late_time');
-                } catch(e){}
                 return;
             }
-            //命中了 0 次 → 钩子没赶上登录态请求（或根本没装上），遮罩还在就刷新重来
+            //命中了 0 次 → 钩子没赶上登录态请求（或根本没装上）
+            //这里只做提示，绝不自动刷新页面（自动刷新会和贴吧自身的跳转互相触发，造成反复刷新）
             if (info.mask){
-                var attempts = 0;
-                var lastTime = 0;
-                try{
-                    attempts = parseInt(sessionStorage.getItem('tbjj_late_count') || '0', 10) || 0;
-                    lastTime = parseInt(sessionStorage.getItem('tbjj_late_time') || '0', 10) || 0;
-                } catch(e){}
-                //最多自动重试 1 次，且与上次间隔 60 秒以上，避免死循环
-                if (attempts < 1 && (Date.now() - lastTime) > 60000){
-                    try{
-                        sessionStorage.setItem('tbjj_late_count', String(attempts + 1));
-                        sessionStorage.setItem('tbjj_late_time', String(Date.now()));
-                    } catch(e){}
-                    console.warn('贴吧页面精简: 免登录补丁没赶上，自动刷新重试（第 ' + (attempts + 1) + ' 次）');
-                    location.reload();
-                    return;
-                }
-                console.warn('贴吧页面精简: 免登录补丁持续未生效，已停止自动刷新');
+                showDiagBadge(summary + ' | ' + navigator.userAgent.slice(0, 60));
             }
-            //实在不行时，在页面左下角显示一个可点开的小红点，方便反馈
-            showDiagBadge(summary + ' | ' + navigator.userAgent.slice(0, 60));
         } catch(e){}
     }
     function showDiagBadge(text){
