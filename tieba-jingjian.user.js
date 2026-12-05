@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         改 贴吧页面精简
 // @namespace    https://coding.net/u/BackRunner/p/GreaseMonkey-JS/git
-// @version      2.9.4
+// @version      2.9.5
 // @description  【可能是你遇到的最好用的贴吧精简脚本】，去除各种广告及扰眼模块，全面支持各种贴吧页面，免登录看帖，【倒序看帖】；本地修改版：新版（SPA）页面免登录看回复、去广告，移除已失效的旧版专属功能；桌面与 iPad/Safari 通用（document-start + 触摸自适应面板）
 // @match      *://tieba.baidu.com/*
 // @match      *://dq.tieba.com/*
@@ -103,6 +103,12 @@
     //=====================
     var startTime = new Date().getTime();
     var finishTime = -1;
+    //本标签页里脚本被执行了多少次：数字一直涨就说明页面在反复刷新（便于定位是谁在刷）
+    var loadCount = 0;
+    try{
+        loadCount = (parseInt(sessionStorage.getItem('tbjj_load_count') || '0', 10) || 0) + 1;
+        sessionStorage.setItem('tbjj_load_count', String(loadCount));
+    } catch(e){}
     //先抓住 GM 存储函数（部分扩展只提供 GM.getValue 这类异步接口，或完全不给）
     var __gmGet = (typeof GM_getValue === 'function') ? GM_getValue : null;
     var __gmSet = (typeof GM_setValue === 'function') ? GM_setValue : null;
@@ -1091,7 +1097,8 @@
                 ' | 钩子:' + (info.hook ? '已装' : '未装') +
                 ' | 命中:' + info.hits +
                 ' | is_login:' + info.login +
-                ' | 遮罩:' + (info.mask ? (info.maskHidden ? '已隐藏' : '存在') : '无');
+                ' | 遮罩:' + (info.mask ? (info.maskHidden ? '已隐藏' : '存在') : '无') +
+                ' | 本标签加载:' + loadCount + '次';
             console.warn('贴吧页面精简: 自检 ' + summary);
             if (info.hits > 0){
                 return;
@@ -1533,6 +1540,20 @@
             url = url.replace('?traceid=','');
         }
         if (url !== window.location.href){
+            //同一目标地址只跳一次：如果贴吧在跳转后又把参数加回来，这里就不会再次跳转，避免无限刷新
+            var key = 'tbjj_redirected_to';
+            var last = null;
+            try{
+                last = sessionStorage.getItem(key);
+            } catch(e){}
+            if (last !== null && last === url){
+                console.warn('贴吧页面精简: 该地址已经重定向过一次，跳过以避免循环刷新');
+                return;
+            }
+            try{
+                sessionStorage.setItem(key, url);
+            } catch(e){}
+            console.warn('贴吧页面精简: 重定向到 ' + url);
             window.location = url;
         }
     }
